@@ -90,7 +90,7 @@ jobs:
             Stop-Process -Id $svc.Id -Force -ErrorAction SilentlyContinue
           }
 
-          Write-Host "5) Stage binaries & compile VaultGuard-Setup-0.2.0.exe via Inno Setup..."
+          Write-Host "5) Stage binaries & compile VaultGuard-Setup-0.3.0.exe via Inno Setup..."
           New-Item -ItemType Directory -Force -Path "dist" | Out-Null
           Copy-Item "$bin\vault-service.exe", "$bin\vault-cli.exe", "$bin\vault-gui.exe" -Destination "dist" -Force
           Copy-Item "README.md", "docs\threat_model.md", "docs\vm_test_checklist.md" -Destination "dist" -Force

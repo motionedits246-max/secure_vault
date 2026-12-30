@@ -1,10 +1,10 @@
-; VaultGuard v0.2.0 Windows x64 Installer (Inno Setup)
+; VaultGuard v0.3.0 Windows x64 Installer (Inno Setup)
 ; - Zero open network ports
 ; - Zero changes to Windows Defender, Secure Boot, UAC, or Test Signing
 ; - Optional Session-0 service registration (unchecked by default for safe first testing)
 
 #define MyAppName "VaultGuard"
-#define MyAppVersion "0.2.0"
+#define MyAppVersion "0.3.0"
 #define MyAppPublisher "VaultGuard"
 #define MyAppExeName "vault-gui.exe"
 
