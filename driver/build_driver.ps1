@@ -61,7 +61,7 @@ $incFlags = @(
 )
 
 $commonCFlags = @(
-    "/nologo", "/c", "/W4", "/WX", "/O2", "/kernel", "/GS", "/Zp8",
+    "/nologo", "/c", "/W4", "/WX", "/wd4324", "/wd4201", "/O2", "/kernel", "/GS", "/Zp8",
     "/D_AMD64_", "/D_WIN64", "/DAMD64", "/DNTDDI_VERSION=0x0A00000B", "/D_WIN32_WINNT=0x0A00"
 ) + $incFlags
 

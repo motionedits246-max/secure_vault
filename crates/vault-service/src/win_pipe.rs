@@ -118,9 +118,10 @@ pub mod server {
                 continue;
             }
 
+            let raw_handle = handle as usize;
             let st = state.clone();
             std::thread::spawn(move || {
-                handle_client(handle, st);
+                handle_client(raw_handle as HANDLE, st);
             });
         }
     }
