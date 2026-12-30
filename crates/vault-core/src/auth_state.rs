@@ -24,8 +24,8 @@ struct SignedThrottleEnvelope {
     hmac_hex: String,
 }
 
-fn state_mac_key(vault_salt: &[u8]) -> VaultResult<[u8; 32]> {
-    Ok(*derive_subkey(vault_salt, b"VaultGuard-Throttle", b"hmac-v1")?)
+fn state_mac_key(vault_id: &[u8]) -> VaultResult<[u8; 32]> {
+    Ok(*derive_subkey(vault_id, b"VaultGuard-Throttle", b"hmac-v1")?)
 }
 
 fn compute_backoff_seconds(failed_attempts: u32) -> i64 {
@@ -41,7 +41,7 @@ fn compute_backoff_seconds(failed_attempts: u32) -> i64 {
     }
 }
 
-pub fn load_state(path: &Path, vault_salt: &[u8]) -> AuthThrottleState {
+pub fn load_state(path: &Path, vault_id: &[u8]) -> AuthThrottleState {
     if !path.exists() {
         return AuthThrottleState::default();
     }
@@ -64,7 +64,7 @@ pub fn load_state(path: &Path, vault_salt: &[u8]) -> AuthThrottleState {
     let Ok(tag) = hex::decode(&env.hmac_hex) else {
         return fail_closed();
     };
-    let Ok(key) = state_mac_key(vault_salt) else {
+    let Ok(key) = state_mac_key(vault_id) else {
         return fail_closed();
     };
     if !verify_hmac_sha256(&key, &payload, &tag) {
@@ -73,8 +73,8 @@ pub fn load_state(path: &Path, vault_salt: &[u8]) -> AuthThrottleState {
     env.state
 }
 
-pub fn save_state(path: &Path, vault_salt: &[u8], state: &AuthThrottleState) -> VaultResult<()> {
-    let key = state_mac_key(vault_salt)?;
+pub fn save_state(path: &Path, vault_id: &[u8], state: &AuthThrottleState) -> VaultResult<()> {
+    let key = state_mac_key(vault_id)?;
     let payload = serde_json::to_vec(state)?;
     let tag = hmac_sha256(&key, &payload)?;
     let env = SignedThrottleEnvelope {
@@ -90,8 +90,8 @@ pub fn save_state(path: &Path, vault_salt: &[u8], state: &AuthThrottleState) -> 
     Ok(())
 }
 
-pub fn check_allowed(path: &Path, vault_salt: &[u8]) -> VaultResult<()> {
-    let state = load_state(path, vault_salt);
+pub fn check_allowed(path: &Path, vault_id: &[u8]) -> VaultResult<()> {
+    let state = load_state(path, vault_id);
     let now = Utc::now().timestamp();
     if state.locked_until_unix > now {
         return Err(VaultError::Throttled((state.locked_until_unix - now) as u64));
@@ -99,17 +99,17 @@ pub fn check_allowed(path: &Path, vault_salt: &[u8]) -> VaultResult<()> {
     Ok(())
 }
 
-pub fn record_failure(path: &Path, vault_salt: &[u8]) -> VaultResult<AuthThrottleState> {
-    let mut state = load_state(path, vault_salt);
+pub fn record_failure(path: &Path, vault_id: &[u8]) -> VaultResult<AuthThrottleState> {
+    let mut state = load_state(path, vault_id);
     let now = Utc::now().timestamp();
     state.failed_attempts = state.failed_attempts.saturating_add(1);
     state.last_failure_unix = now;
     let delay = compute_backoff_seconds(state.failed_attempts);
     state.locked_until_unix = now + delay;
-    save_state(path, vault_salt, &state)?;
+    save_state(path, vault_id, &state)?;
     Ok(state)
 }
 
-pub fn record_success(path: &Path, vault_salt: &[u8]) -> VaultResult<()> {
-    save_state(path, vault_salt, &AuthThrottleState::default())
+pub fn record_success(path: &Path, vault_id: &[u8]) -> VaultResult<()> {
+    save_state(path, vault_id, &AuthThrottleState::default())
 }

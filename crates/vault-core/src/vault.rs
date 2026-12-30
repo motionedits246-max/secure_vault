@@ -550,7 +550,7 @@ pub fn init_vault(
     };
 
     save_header(vault_dir, &header)?;
-    auth_state::record_success(&vault_dir.join(AUTH_STATE_FILE), &pw_salt)?;
+    auth_state::record_success(&vault_dir.join(AUTH_STATE_FILE), &vault_id)?;
     AuditLog::append(
         &vault_dir.join(AUDIT_FILE),
         "VAULT_CREATED",
@@ -595,13 +595,13 @@ pub fn unlock_with_password(
     actor: &str,
 ) -> VaultResult<UnlockedVault> {
     let header = load_header(vault_dir)?;
+    let vault_id = decode_16(&header.vault_id_hex)?;
     let salt = B64
         .decode(&header.password_slot.salt_b64)
         .map_err(|_| VaultError::InvalidFormat("Bad password salt".into()))?;
     let auth_path = vault_dir.join(AUTH_STATE_FILE);
-    auth_state::check_allowed(&auth_path, &salt)?;
+    auth_state::check_allowed(&auth_path, &vault_id)?;
 
-    let vault_id = decode_16(&header.vault_id_hex)?;
     let kek = derive_kek_argon2id(password, &salt, &header.password_slot.argon2)?;
     let nonce = decode_12_b64(&header.password_slot.nonce_b64)?;
     let wrapped = B64
@@ -611,7 +611,7 @@ pub fn unlock_with_password(
     let dek_vec = match aead_decrypt(&kek, &nonce, &wrapped, &slot_aad(&vault_id, b"password")) {
         Ok(v) => v,
         Err(_) => {
-            let st = auth_state::record_failure(&auth_path, &salt)?;
+            let st = auth_state::record_failure(&auth_path, &vault_id)?;
             let _ = AuditLog::append(
                 &vault_dir.join(AUDIT_FILE),
                 "AUTH_FAILED",
@@ -622,7 +622,7 @@ pub fn unlock_with_password(
         }
     };
 
-    auth_state::record_success(&auth_path, &salt)?;
+    auth_state::record_success(&auth_path, &vault_id)?;
     let unlocked = finish_unlock(vault_dir, header, vault_id, dek_vec)?;
     AuditLog::append(
         &vault_dir.join(AUDIT_FILE),
@@ -684,13 +684,10 @@ fn unlock_with_raw_recovery_key(
     audit_detail: &str,
 ) -> VaultResult<UnlockedVault> {
     let header = load_header(vault_dir)?;
-    let salt = B64
-        .decode(&header.password_slot.salt_b64)
-        .map_err(|_| VaultError::InvalidFormat("Bad salt".into()))?;
-    let auth_path = vault_dir.join(AUTH_STATE_FILE);
-    auth_state::check_allowed(&auth_path, &salt)?;
-
     let vault_id = decode_16(&header.vault_id_hex)?;
+    let auth_path = vault_dir.join(AUTH_STATE_FILE);
+    auth_state::check_allowed(&auth_path, &vault_id)?;
+
     let rec_kek = derive_subkey(raw_key, &vault_id, b"VaultGuard-Recovery-KEK-v1")?;
     let nonce = decode_12_b64(&header.recovery_slot.nonce_b64)?;
     let wrapped = B64
@@ -700,7 +697,7 @@ fn unlock_with_raw_recovery_key(
     let dek_vec = match aead_decrypt(&rec_kek, &nonce, &wrapped, &slot_aad(&vault_id, b"recovery")) {
         Ok(v) => v,
         Err(_) => {
-            let st = auth_state::record_failure(&auth_path, &salt)?;
+            let st = auth_state::record_failure(&auth_path, &vault_id)?;
             let _ = AuditLog::append(
                 &vault_dir.join(AUDIT_FILE),
                 "RECOVERY_FAILED",
@@ -710,7 +707,7 @@ fn unlock_with_raw_recovery_key(
             return Err(VaultError::InvalidCredential);
         }
     };
-    auth_state::record_success(&auth_path, &salt)?;
+    auth_state::record_success(&auth_path, &vault_id)?;
     let unlocked = finish_unlock(vault_dir, header, vault_id, dek_vec)?;
     AuditLog::append(
         &vault_dir.join(AUDIT_FILE),
