@@ -57,7 +57,7 @@ mod imp {
             .collect()
     }
 
-    pub fn is_token_elevated_admin(token: *mut c_void) -> bool {
+    fn is_token_elevated_admin(token: *mut c_void) -> bool {
         unsafe {
             let mut elev = TOKEN_ELEVATION { TokenIsElevated: 0 };
             let mut ret_len = 0u32;

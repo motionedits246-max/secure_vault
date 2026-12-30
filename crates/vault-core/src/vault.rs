@@ -274,7 +274,7 @@ impl UnlockedVault {
             .entries
             .iter()
             .find(|e| !e.is_dir && e.rel_path.eq_ignore_ascii_case(&clean))
-            .ok_or_else(|| VaultError::NotFound(clean))?;
+            .ok_or(VaultError::NotFound(clean))?;
         self.decrypt_entry(entry)
     }
 
@@ -339,7 +339,7 @@ impl UnlockedVault {
             .entries
             .iter()
             .position(|e| e.rel_path.eq_ignore_ascii_case(&clean))
-            .ok_or_else(|| VaultError::NotFound(clean))?;
+            .ok_or(VaultError::NotFound(clean))?;
         let removed = self.manifest.entries.remove(pos);
         self.save_manifest()?;
         let _ = fs::remove_file(self.vault_dir.join(DATA_DIR).join(&removed.blob_name));
