@@ -14,6 +14,16 @@ pub const SERVICE_NAME: &str = "VaultGuardSvc";
 pub const SERVICE_DISPLAY_NAME: &str = "VaultGuard Secure Folder Protection Service";
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024; // 16 MiB cap against DoS
 
+/// Default secured storage path on C: (hidden system app-data directory,
+/// allowed by the OS safety blocklist while isolating from normal Users).
+pub fn default_vault_dir() -> String {
+    if cfg!(windows) {
+        r"C:\ProgramData\VaultGuard\VaultStore".to_string()
+    } else {
+        "./VaultStore".to_string()
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum IpcError {
     #[error("I/O error: {0}")]

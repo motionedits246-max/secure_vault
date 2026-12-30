@@ -471,6 +471,7 @@ mod tests {
         assert!(check_system_folder_blocklist(Path::new("C:\\")).is_some());
         assert!(check_system_folder_blocklist(Path::new("D:\\")).is_some());
         assert!(check_system_folder_blocklist(Path::new("D:\\MyPrivateVault")).is_none());
+        assert!(check_system_folder_blocklist(Path::new("C:\\ProgramData\\VaultGuard\\VaultStore")).is_none());
     }
 
     #[test]

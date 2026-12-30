@@ -74,6 +74,7 @@ pub mod server {
     pub fn run_pipe_loop(state: ServiceState) {
         let pipe_name = win_acl::to_wide(PIPE_NAME);
         let active_clients = Arc::new(AtomicUsize::new(0));
+        let mut consecutive_denied = 0u32;
         while !state.is_exit_authorized() {
             let sd = match win_acl::parse_sddl(win_acl::PIPE_SDDL) {
                 Ok(sd) => sd,
@@ -109,10 +110,20 @@ pub mod server {
             }
 
             if handle == INVALID_HANDLE_VALUE {
-                eprintln!("[VaultGuard] CreateNamedPipeW failed: {}", io::Error::last_os_error());
+                let err_code = io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                // If another VaultGuardSvc already owns the pipe with strict ACL, exit cleanly
+                // instead of spinning in the background.
+                if err_code == 5 /* ERROR_ACCESS_DENIED */ {
+                    consecutive_denied += 1;
+                    if consecutive_denied >= 3 {
+                        return;
+                    }
+                }
+                let _ = writeln!(io::stderr(), "[VaultGuard] CreateNamedPipeW failed: err={err_code}");
                 std::thread::sleep(std::time::Duration::from_millis(500));
                 continue;
             }
+            consecutive_denied = 0;
 
             let connected = unsafe { ConnectNamedPipe(handle, std::ptr::null_mut()) };
             let last_err = io::Error::last_os_error().raw_os_error().unwrap_or(0);

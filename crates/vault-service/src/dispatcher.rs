@@ -291,6 +291,8 @@ impl ServiceState {
                         }
                     }
                 }
+                // Immediately secure VaultGuard's own storage directory on C: with protected NTFS DACL
+                let _ = win_acl::lock_folder_ntfs(Path::new(&vault_dir), self.running_as_service);
                 win_power::trim_working_set();
 
                 IpcResponse::VaultInitialized {

@@ -108,7 +108,12 @@ fn main() {
             }
         }
         "--foreground" => {
-            println!("VaultGuardSvc v{} running (zero network ports, Named Pipe IPC, sleep/hibernate/lock auto-lock).", env!("CARGO_PKG_VERSION"));
+            use std::io::Write;
+            let _ = writeln!(
+                std::io::stdout(),
+                "VaultGuardSvc v{} running (zero network ports, Named Pipe IPC, sleep/hibernate/lock auto-lock).",
+                env!("CARGO_PKG_VERSION")
+            );
             let state = ServiceState::new(false);
             state.spawn_idle_and_battery_reaper();
             win_power::spawn_power_and_session_watcher(state.clone());
@@ -120,7 +125,7 @@ fn main() {
             #[cfg(not(windows))]
             {
                 let _ = state;
-                eprintln!("Named Pipe server requires Windows.");
+                let _ = writeln!(std::io::stderr(), "Named Pipe server requires Windows.");
             }
         }
         other => {

@@ -157,6 +157,9 @@ mod tray {
         if svc_path.exists() {
             let _ = Command::new(svc_path)
                 .arg("--foreground")
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
                 .creation_flags(CREATE_NO_WINDOW)
                 .spawn();
         }

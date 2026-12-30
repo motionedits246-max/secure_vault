@@ -64,6 +64,7 @@ struct ToastState {
 struct VaultGuardApp {
     tab: Tab,
     dwm_applied: bool,
+    auto_connected: bool,
     status: Option<ServiceStatus>,
     last_error: Option<String>,
     toast: Option<ToastState>,
@@ -130,12 +131,13 @@ impl Default for VaultGuardApp {
         Self {
             tab: Tab::Dashboard,
             dwm_applied: false,
+            auto_connected: false,
             status: None,
             last_error: None,
             toast: None,
 
-            vault_dir: r"D:\VaultStore".into(),
-            target_folder: r"D:\PrivateDocs".into(),
+            vault_dir: vault_ipc::default_vault_dir(),
+            target_folder: String::new(),
 
             scan_report: None,
             scan_running: false,
@@ -203,11 +205,97 @@ impl VaultGuardApp {
         self.show_toast(ctx, format!("Copied {label} to clipboard"), false);
     }
 
+    fn ensure_service_running_hidden() {
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            if let Ok(exe) = std::env::current_exe() {
+                if let Some(dir) = exe.parent() {
+                    let svc = dir.join("vault-service.exe");
+                    if svc.exists() {
+                        let _ = std::process::Command::new(svc)
+                            .arg("--foreground")
+                            .stdin(std::process::Stdio::null())
+                            .stdout(std::process::Stdio::null())
+                            .stderr(std::process::Stdio::null())
+                            .creation_flags(CREATE_NO_WINDOW)
+                            .spawn();
+                    }
+                }
+            }
+        }
+    }
+
+    fn restart_as_admin() {
+        #[cfg(windows)]
+        {
+            use std::ffi::OsStr;
+            use std::os::windows::ffi::OsStrExt;
+            #[link(name = "shell32")]
+            extern "system" {
+                fn ShellExecuteW(
+                    hwnd: *mut core::ffi::c_void,
+                    lp_operation: *const u16,
+                    lp_file: *const u16,
+                    lp_parameters: *const u16,
+                    lp_directory: *const u16,
+                    n_show_cmd: i32,
+                ) -> *mut core::ffi::c_void;
+            }
+            let wide = |s: &str| -> Vec<u16> {
+                OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
+            };
+            if let Ok(exe) = std::env::current_exe() {
+                let verb = wide("runas");
+                let file = wide(&exe.to_string_lossy());
+                let res = unsafe {
+                    ShellExecuteW(
+                        std::ptr::null_mut(),
+                        verb.as_ptr(),
+                        file.as_ptr(),
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        1, // SW_SHOWNORMAL
+                    )
+                };
+                if (res as isize) > 32 {
+                    std::process::exit(0);
+                }
+            }
+        }
+    }
+
+    fn open_pipe_with_autostart() -> std::io::Result<std::fs::File> {
+        match OpenOptions::new().read(true).write(true).open(PIPE_NAME) {
+            Ok(p) => return Ok(p),
+            Err(e) => {
+                let raw = e.raw_os_error().unwrap_or(0);
+                if raw != 2 && raw != 231 {
+                    return Err(e);
+                }
+            }
+        }
+        // Pipe missing (os error 2) or momentarily busy (231): spawn background service & retry!
+        Self::ensure_service_running_hidden();
+        let mut last_err = std::io::Error::new(std::io::ErrorKind::NotFound, "Service pipe starting");
+        for _ in 0..12 {
+            std::thread::sleep(std::time::Duration::from_millis(180));
+            match OpenOptions::new().read(true).write(true).open(PIPE_NAME) {
+                Ok(p) => return Ok(p),
+                Err(e) => last_err = e,
+            }
+        }
+        Err(last_err)
+    }
+
     fn send(&mut self, ctx: &egui::Context, req: IpcRequest) -> Option<IpcResponse> {
-        let mut pipe = match OpenOptions::new().read(true).write(true).open(PIPE_NAME) {
+        let mut pipe = match Self::open_pipe_with_autostart() {
             Ok(p) => p,
             Err(e) => {
-                let msg = format!("Service pipe offline: {e}");
+                let msg = format!(
+                    "Service pipe offline: {e}. Make sure vault-service.exe is in the same folder as vault-gui.exe."
+                );
                 self.last_error = Some(msg.clone());
                 self.show_toast(ctx, msg, true);
                 return None;
@@ -324,6 +412,10 @@ impl eframe::App for VaultGuardApp {
         if !self.dwm_applied {
             dwm::apply_window_glass_attributes();
             self.dwm_applied = true;
+        }
+        if !self.auto_connected {
+            self.auto_connected = true;
+            self.refresh_status(ctx);
         }
 
         if ctx.input_mut(|i| i.consume_shortcut(&PANIC_SHORTCUT)) {
@@ -444,7 +536,7 @@ impl VaultGuardApp {
                         s.auto_locks_triggered
                     )
                 } else {
-                    "v0.4.1 • Headless tray active • Click Refresh to link Named Pipe".into()
+                    "v0.4.2 • Headless tray active • Linking local Named Pipe...".into()
                 };
                 ui.label(RichText::new(sub).size(12.0).color(Palette::TEXT_SECONDARY));
             });
@@ -461,6 +553,13 @@ impl VaultGuardApp {
                     .clicked()
                 {
                     self.refresh_status(ctx);
+                }
+                if self.status.as_ref().is_some_and(|s| !s.caller_is_elevated)
+                    && pill_button(ui, Some(LucideIcon::ShieldAlert), "Run as Admin", PillStyle::Glass, true)
+                        .on_hover_text("Restart VaultGuard elevated via Windows UAC for Lock/Unlock actions")
+                        .clicked()
+                {
+                    Self::restart_as_admin();
                 }
             });
         });
@@ -485,9 +584,15 @@ impl VaultGuardApp {
             let input_w = (ui.available_width() - 140.0).clamp(240.0, 560.0);
             ui.horizontal(|ui| {
                 ui.allocate_ui_with_layout(Vec2::new(118.0, 32.0), Layout::left_to_right(Align::Center), |ui| {
-                    ui.label(RichText::new("Vault Container").size(13.0).color(Palette::TEXT_SECONDARY));
+                    ui.label(RichText::new("Vault Storage").size(13.0).color(Palette::TEXT_SECONDARY));
                 });
-                glass_input(ui, LucideIcon::FolderLock, &mut self.vault_dir, r"D:\VaultStore", input_w, false, None);
+                glass_input(ui, LucideIcon::FolderLock, &mut self.vault_dir, r"C:\ProgramData\VaultGuard\VaultStore", input_w - 135.0, false, None);
+                if pill_button(ui, Some(LucideIcon::ShieldCheck), "Default (C:)", PillStyle::Glass, true)
+                    .on_hover_text("Use VaultGuard's secured default storage on C:\\ProgramData\\VaultGuard\\VaultStore")
+                    .clicked()
+                {
+                    self.vault_dir = vault_ipc::default_vault_dir();
+                }
             });
             ui.horizontal(|ui| {
                 ui.allocate_ui_with_layout(Vec2::new(118.0, 32.0), Layout::left_to_right(Align::Center), |ui| {
@@ -715,7 +820,12 @@ impl VaultGuardApp {
             });
             ui.add_space(10.0);
 
-            glass_input(ui, LucideIcon::FolderLock, &mut self.vault_dir, r"D:\VaultStore", 440.0, false, None);
+            glass_input(ui, LucideIcon::FolderLock, &mut self.vault_dir, r"C:\ProgramData\VaultGuard\VaultStore", 440.0, false, None);
+            ui.label(
+                RichText::new("Auto-secured default on C: (protected NTFS ACL applied immediately on creation).")
+                    .size(11.5)
+                    .color(Palette::TEXT_MUTED),
+            );
             ui.add_space(4.0);
             ui.label(RichText::new("Memory & Battery Profile (Argon2id)").size(12.5).color(Palette::TEXT_SECONDARY));
             segmented_tabs(
@@ -871,7 +981,7 @@ impl VaultGuardApp {
             });
             ui.add_space(10.0);
 
-            glass_input(ui, LucideIcon::FolderLock, &mut self.vault_dir, r"D:\VaultStore", 440.0, false, None);
+            glass_input(ui, LucideIcon::FolderLock, &mut self.vault_dir, r"C:\ProgramData\VaultGuard\VaultStore", 440.0, false, None);
             segmented_tabs(
                 ui,
                 "unlock_method",
@@ -1347,7 +1457,7 @@ fn main() -> eframe::Result<()> {
             .with_inner_size([1020.0, 740.0])
             .with_min_inner_size([840.0, 600.0])
             .with_icon(theme::build_app_icon())
-            .with_title("VaultGuard v0.4.1"),
+            .with_title("VaultGuard v0.4.2"),
         ..Default::default()
     };
     eframe::run_native(

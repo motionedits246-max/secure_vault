@@ -1,11 +1,12 @@
-; VaultGuard v0.4.1 Windows x64 Installer (Inno Setup)
+; VaultGuard v0.4.2 Windows x64 Installer (Inno Setup)
+; - Automatically creates secured default vault root on C:\ProgramData\VaultGuard\VaultStore
 ; - Automatically registers vault-tray.exe for Windows startup (HKCU\...\Run)
 ; - Always runs headlessly in the system tray even when the GUI window is closed
 ; - Zero open network ports
 ; - Zero changes to Windows Defender, Secure Boot, UAC, or Test Signing
 
 #define MyAppName "VaultGuard"
-#define MyAppVersion "0.4.1"
+#define MyAppVersion "0.4.2"
 #define MyAppPublisher "VaultGuard"
 #define MyAppExeName "vault-gui.exe"
 #define MyTrayExeName "vault-tray.exe"
@@ -37,6 +38,9 @@ Name: "installservice"; Description: "Register hardened Session-0 Service (Vault
 
 [Registry]
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "VaultGuard"; ValueData: """{app}\{#MyTrayExeName}"""; Flags: uninsdeletevalue; Tasks: autostart
+
+[Dirs]
+Name: "{commonappdata}\VaultGuard"; Permissions: admins-full system-full
 
 [Files]
 Source: "..\dist\vault-gui.exe"; DestDir: "{app}"; Flags: ignoreversion
