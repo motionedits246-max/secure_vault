@@ -7,6 +7,8 @@ pub mod server {
     use crate::dispatcher::ServiceState;
     use crate::win_acl;
     use std::io::{self, Read, Write};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::Foundation::LocalFree;
     use windows_sys::Win32::Security::{RevertToSelf, SECURITY_ATTRIBUTES};
@@ -19,6 +21,8 @@ pub mod server {
     use vault_ipc::{read_frame, write_frame, IpcRequest, PIPE_NAME};
 
     const PIPE_ACCESS_DUPLEX: u32 = 0x0000_0003;
+    const MAX_CONCURRENT_CLIENTS: usize = 16;
+    const WORKER_STACK_BYTES: usize = 256 * 1024; // 75% smaller than default 1 MiB stack
 
     struct PipeHandle(HANDLE);
 
@@ -69,6 +73,7 @@ pub mod server {
 
     pub fn run_pipe_loop(state: ServiceState) {
         let pipe_name = win_acl::to_wide(PIPE_NAME);
+        let active_clients = Arc::new(AtomicUsize::new(0));
         while !state.is_exit_authorized() {
             let sd = match win_acl::parse_sddl(win_acl::PIPE_SDDL) {
                 Ok(sd) => sd,
@@ -118,11 +123,25 @@ pub mod server {
                 continue;
             }
 
+            if active_clients.load(Ordering::Relaxed) >= MAX_CONCURRENT_CLIENTS {
+                unsafe {
+                    DisconnectNamedPipe(handle);
+                    CloseHandle(handle);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                continue;
+            }
+            active_clients.fetch_add(1, Ordering::Relaxed);
+            let counter = active_clients.clone();
             let raw_handle = handle as usize;
             let st = state.clone();
-            std::thread::spawn(move || {
-                handle_client(raw_handle as HANDLE, st);
-            });
+            let _ = std::thread::Builder::new()
+                .name("vg-pipe-client".into())
+                .stack_size(WORKER_STACK_BYTES)
+                .spawn(move || {
+                    handle_client(raw_handle as HANDLE, st);
+                    counter.fetch_sub(1, Ordering::Relaxed);
+                });
         }
     }
 

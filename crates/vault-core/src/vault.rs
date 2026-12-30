@@ -1,9 +1,10 @@
 use crate::audit::AuditLog;
 use crate::auth_state;
 use crate::crypto::{
-    aead_decrypt, aead_encrypt, decrypt_chunked, derive_kek_argon2id, derive_subkey,
-    encrypt_chunked, hmac_sha256, random_bytes, random_key, sha256_bytes, sha256_hex,
-    verify_hmac_sha256, Argon2Params, DEFAULT_CHUNK_SIZE, KEY_LEN, NONCE_LEN, NONCE_PREFIX_LEN,
+    aead_decrypt, aead_encrypt, decrypt_chunked, decrypt_chunked_stream, derive_kek_argon2id,
+    derive_subkey, encrypt_chunked, encrypt_chunked_stream, hmac_sha256, random_bytes, random_key,
+    sha256_bytes, sha256_hex, verify_hmac_sha256, Argon2Params, DEFAULT_CHUNK_SIZE, KEY_LEN,
+    NONCE_LEN, NONCE_PREFIX_LEN,
 };
 use crate::error::{VaultError, VaultResult};
 use crate::recovery::{
@@ -15,6 +16,7 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Component, Path as StdPath, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
@@ -266,6 +268,134 @@ impl UnlockedVault {
         Ok(entry)
     }
 
+    /// Low-memory streaming ingest of a single file from disk (~128 KiB peak RAM).
+    pub fn put_file_from_path(
+        &mut self,
+        rel_path: &str,
+        src_path: &StdPath,
+        actor: &str,
+    ) -> VaultResult<ManifestEntry> {
+        let clean_rel = sanitize_rel_path(rel_path)?;
+        let meta = fs::metadata(src_path)?;
+        let file_id = *Uuid::new_v4().as_bytes();
+        let file_salt = random_bytes::<32>();
+        let nonce_prefix = random_bytes::<NONCE_PREFIX_LEN>();
+        let file_key = derive_file_key(&self.dek, &file_salt, &file_id)?;
+
+        let blob_name = format!("{}.vgb", Uuid::new_v4().simple());
+        let data_dir = self.vault_dir.join(DATA_DIR);
+        fs::create_dir_all(&data_dir)?;
+        let blob_path = data_dir.join(&blob_name);
+        let tmp_path = blob_path.with_extension("vgb.tmp");
+
+        let mut reader = std::io::BufReader::with_capacity(DEFAULT_CHUNK_SIZE, fs::File::open(src_path)?);
+        let mut writer = std::io::BufWriter::with_capacity(DEFAULT_CHUNK_SIZE, fs::File::create(&tmp_path)?);
+        let (total_chunks, digest_hex) = encrypt_chunked_stream(
+            &file_key,
+            &self.vault_id,
+            &file_id,
+            &nonce_prefix,
+            DEFAULT_CHUNK_SIZE,
+            &mut reader,
+            &mut writer,
+        )?;
+        drop(writer);
+        fs::rename(&tmp_path, &blob_path)?;
+
+        let entry = ManifestEntry {
+            file_id_hex: hex::encode(file_id),
+            blob_name,
+            rel_path: clean_rel.clone(),
+            is_dir: false,
+            plaintext_size: meta.len(),
+            modified_unix: Utc::now().timestamp(),
+            file_salt_b64: B64.encode(file_salt),
+            nonce_prefix_b64: B64.encode(nonce_prefix),
+            chunk_size: DEFAULT_CHUNK_SIZE,
+            total_chunks,
+            sha256_hex: digest_hex,
+        };
+
+        let old_blobs: Vec<String> = self
+            .manifest
+            .entries
+            .iter()
+            .filter(|e| e.rel_path.eq_ignore_ascii_case(&clean_rel))
+            .map(|e| e.blob_name.clone())
+            .collect();
+        self.manifest
+            .entries
+            .retain(|e| !e.rel_path.eq_ignore_ascii_case(&clean_rel));
+        self.manifest.entries.push(entry.clone());
+        self.save_manifest()?;
+
+        for ob in old_blobs {
+            let _ = fs::remove_file(data_dir.join(ob));
+        }
+
+        AuditLog::append(
+            &self.vault_dir.join(AUDIT_FILE),
+            "FILE_ENCRYPTED",
+            actor,
+            &format!("streamed {} bytes (opaque blob)", meta.len()),
+        )?;
+        Ok(entry)
+    }
+
+    /// Low-memory streaming integrity check for one entry without keeping plaintext in RAM.
+    pub fn verify_entry_streaming(&self, entry: &ManifestEntry) -> VaultResult<u64> {
+        let file_id = decode_16(&entry.file_id_hex)?;
+        let file_salt = B64
+            .decode(&entry.file_salt_b64)
+            .map_err(|_| VaultError::InvalidFormat("Bad file_salt_b64".into()))?;
+        let nonce_prefix_vec = B64
+            .decode(&entry.nonce_prefix_b64)
+            .map_err(|_| VaultError::InvalidFormat("Bad nonce_prefix_b64".into()))?;
+        if nonce_prefix_vec.len() != NONCE_PREFIX_LEN {
+            return Err(VaultError::InvalidFormat("Bad nonce prefix length".into()));
+        }
+        let mut nonce_prefix = [0u8; NONCE_PREFIX_LEN];
+        nonce_prefix.copy_from_slice(&nonce_prefix_vec);
+
+        let file_key = derive_file_key(&self.dek, &file_salt, &file_id)?;
+        let blob_path = self.vault_dir.join(DATA_DIR).join(&entry.blob_name);
+        let mut reader = std::io::BufReader::with_capacity(DEFAULT_CHUNK_SIZE, fs::File::open(blob_path)?);
+        let mut sink = std::io::sink();
+        let (bytes, actual_hash) = decrypt_chunked_stream(
+            &file_key,
+            &self.vault_id,
+            &file_id,
+            &nonce_prefix,
+            entry.total_chunks,
+            &mut reader,
+            &mut sink,
+        )?;
+        if actual_hash != entry.sha256_hex {
+            return Err(VaultError::InvalidFormat(
+                "Plaintext SHA-256 verification failed".into(),
+            ));
+        }
+        Ok(bytes)
+    }
+
+    /// Decrypt an entry into locked/zeroizing memory for the Built-in Vault Browser (capped to `max_bytes`).
+    pub fn read_entry_capped(&self, rel_path: &str, max_bytes: usize) -> VaultResult<Zeroizing<Vec<u8>>> {
+        let clean = sanitize_rel_path(rel_path)?;
+        let entry = self
+            .manifest
+            .entries
+            .iter()
+            .find(|e| !e.is_dir && e.rel_path.eq_ignore_ascii_case(&clean))
+            .ok_or(VaultError::NotFound(clean))?;
+        if entry.plaintext_size > max_bytes as u64 {
+            return Err(VaultError::Denied(format!(
+                "File ({} bytes) exceeds in-memory preview limit ({} bytes); use Export instead.",
+                entry.plaintext_size, max_bytes
+            )));
+        }
+        self.decrypt_entry(entry)
+    }
+
     /// Decrypt an entry into locked/zeroizing memory for the Built-in Vault Browser.
     pub fn read_entry(&self, rel_path: &str) -> VaultResult<Zeroizing<Vec<u8>>> {
         let clean = sanitize_rel_path(rel_path)?;
@@ -318,18 +448,58 @@ impl UnlockedVault {
         dest_path: &StdPath,
         actor: &str,
     ) -> VaultResult<u64> {
-        let pt = self.read_entry(rel_path)?;
+        let clean = sanitize_rel_path(rel_path)?;
+        let entry = self
+            .manifest
+            .entries
+            .iter()
+            .find(|e| !e.is_dir && e.rel_path.eq_ignore_ascii_case(&clean))
+            .ok_or(VaultError::NotFound(clean))?;
+        let file_id = decode_16(&entry.file_id_hex)?;
+        let file_salt = B64
+            .decode(&entry.file_salt_b64)
+            .map_err(|_| VaultError::InvalidFormat("Bad file_salt_b64".into()))?;
+        let nonce_prefix_vec = B64
+            .decode(&entry.nonce_prefix_b64)
+            .map_err(|_| VaultError::InvalidFormat("Bad nonce_prefix_b64".into()))?;
+        if nonce_prefix_vec.len() != NONCE_PREFIX_LEN {
+            return Err(VaultError::InvalidFormat("Bad nonce prefix length".into()));
+        }
+        let mut nonce_prefix = [0u8; NONCE_PREFIX_LEN];
+        nonce_prefix.copy_from_slice(&nonce_prefix_vec);
+
         if let Some(parent) = dest_path.parent() {
             fs::create_dir_all(parent)?;
         }
-        fs::write(dest_path, pt.as_slice())?;
+        let file_key = derive_file_key(&self.dek, &file_salt, &file_id)?;
+        let blob_path = self.vault_dir.join(DATA_DIR).join(&entry.blob_name);
+        let tmp_dest = dest_path.with_extension("vgexport.tmp");
+        let mut reader = std::io::BufReader::with_capacity(DEFAULT_CHUNK_SIZE, fs::File::open(blob_path)?);
+        let mut writer = std::io::BufWriter::with_capacity(DEFAULT_CHUNK_SIZE, fs::File::create(&tmp_dest)?);
+        let (written, actual_hash) = decrypt_chunked_stream(
+            &file_key,
+            &self.vault_id,
+            &file_id,
+            &nonce_prefix,
+            entry.total_chunks,
+            &mut reader,
+            &mut writer,
+        )?;
+        drop(writer);
+        if actual_hash != entry.sha256_hex {
+            let _ = fs::remove_file(&tmp_dest);
+            return Err(VaultError::InvalidFormat(
+                "Exported plaintext SHA-256 verification failed".into(),
+            ));
+        }
+        fs::rename(&tmp_dest, dest_path)?;
         AuditLog::append(
             &self.vault_dir.join(AUDIT_FILE),
             "FILE_EXPORTED",
             actor,
-            &format!("exported {} bytes", pt.len()),
+            &format!("stream-exported {written} bytes"),
         )?;
-        Ok(pt.len() as u64)
+        Ok(written)
     }
 
     pub fn remove_entry(&mut self, rel_path: &str, actor: &str) -> VaultResult<()> {
@@ -352,13 +522,24 @@ impl UnlockedVault {
         Ok(())
     }
 
-    /// Ingest an entire source folder into Mode B opaque blobs using a crash-safe write-ahead journal.
-    /// If `remove_source` is true, plaintext files are only deleted AFTER ciphertext round-trip SHA-256 verification.
+    /// Ingest an entire source folder into Mode B opaque blobs using a crash-safe write-ahead journal
+    /// and low-memory streaming encryption (~128 KiB peak RAM even for multi-GB files).
     pub fn ingest_directory(
         &mut self,
         source_dir: &StdPath,
         remove_source: bool,
         actor: &str,
+    ) -> VaultResult<usize> {
+        let never = AtomicBool::new(false);
+        self.ingest_directory_cancellable(source_dir, remove_source, actor, &never)
+    }
+
+    pub fn ingest_directory_cancellable(
+        &mut self,
+        source_dir: &StdPath,
+        remove_source: bool,
+        actor: &str,
+        cancel: &AtomicBool,
     ) -> VaultResult<usize> {
         if !source_dir.is_dir() {
             return Err(VaultError::NotFound(source_dir.display().to_string()));
@@ -371,29 +552,32 @@ impl UnlockedVault {
         let mut count = 0usize;
 
         for (abs_path, rel_path) in files {
-            let pt = Zeroizing::new(fs::read(&abs_path)?);
-            let pt_hash = sha256_hex(&pt);
+            if cancel.load(Ordering::Relaxed) {
+                AuditLog::append(
+                    &self.vault_dir.join(AUDIT_FILE),
+                    "FOLDER_LOCK_CANCELLED",
+                    actor,
+                    &format!("cancelled after {count} file(s)"),
+                )?;
+                break;
+            }
 
             journal.items.push(JournalItem {
                 rel_path: rel_path.clone(),
                 blob_name: String::new(),
-                plaintext_sha256: pt_hash.clone(),
+                plaintext_sha256: String::new(),
                 phase: JournalPhase::Pending,
             });
             save_journal(&journal_path, &journal)?;
 
-            let entry = self.put_file(&rel_path, &pt, actor)?;
+            let entry = self.put_file_from_path(&rel_path, &abs_path, actor)?;
 
-            // Verify round-trip decryption before touching source plaintext.
-            let check_pt = self.decrypt_entry(&entry)?;
-            if sha256_hex(&check_pt) != pt_hash {
-                return Err(VaultError::InvalidFormat(format!(
-                    "Round-trip verification failed for {rel_path}"
-                )));
-            }
+            // Streaming round-trip verification before touching source plaintext.
+            let _ = self.verify_entry_streaming(&entry)?;
 
             if let Some(last) = journal.items.last_mut() {
                 last.blob_name = entry.blob_name.clone();
+                last.plaintext_sha256 = entry.sha256_hex.clone();
                 last.phase = JournalPhase::EncryptedVerified;
             }
             save_journal(&journal_path, &journal)?;
@@ -446,13 +630,15 @@ impl UnlockedVault {
     }
 
     pub fn verify_all_blobs(&self) -> VaultResult<usize> {
+        let mut verified = 0usize;
         for entry in &self.manifest.entries {
             if entry.is_dir {
                 continue;
             }
-            let _ = self.decrypt_entry(entry)?;
+            let _ = self.verify_entry_streaming(entry)?;
+            verified += 1;
         }
-        Ok(self.manifest.entries.len())
+        Ok(verified)
     }
 }
 

@@ -199,4 +199,38 @@ mod tests {
         assert!(matches!(res, Err(VaultError::Throttled(_))));
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn streaming_multichunk_ingest_export_and_verify() {
+        let vault_dir = temp_dir("stream_vault");
+        let src_dir = temp_dir("stream_src");
+        let export_path = temp_dir("stream_exp").join("large.bin");
+        // 300 KiB spans 5x 64 KiB chunks, streaming with constant ~128 KiB RAM
+        let payload: Vec<u8> = (0..(300 * 1024)).map(|i| (i % 251) as u8).collect();
+        fs::write(src_dir.join("large.bin"), &payload).unwrap();
+
+        let _ = init_vault(
+            &vault_dir,
+            b"StreamPass!2026#",
+            Argon2Params::fast_for_tests(),
+            "admin",
+        )
+        .unwrap();
+        let mut v = unlock_with_password(&vault_dir, b"StreamPass!2026#", "admin").unwrap();
+        let count = v.ingest_directory(&src_dir, false, "admin").unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(v.verify_all_blobs().unwrap(), 1);
+        assert_eq!(
+            v.export_entry_to_path("large.bin", &export_path, "admin").unwrap(),
+            payload.len() as u64
+        );
+        assert_eq!(fs::read(&export_path).unwrap(), payload);
+        assert!(v.read_entry_capped("large.bin", 64 * 1024).is_err());
+
+        let _ = fs::remove_dir_all(&vault_dir);
+        let _ = fs::remove_dir_all(&src_dir);
+        if let Some(p) = export_path.parent() {
+            let _ = fs::remove_dir_all(p);
+        }
+    }
 }

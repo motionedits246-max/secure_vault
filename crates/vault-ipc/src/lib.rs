@@ -42,6 +42,35 @@ pub struct VaultEntrySummary {
     pub blob_name: String,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Argon2Profile {
+    BatteryLowRam,
+    #[default]
+    Balanced,
+    HighSecurity,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PowerPolicy {
+    pub lock_on_sleep_hibernate: bool,
+    pub lock_on_session_lock: bool,
+    pub lock_on_low_battery: bool,
+    pub low_battery_threshold_pct: u8,
+    pub idle_timeout_secs: u64,
+}
+
+impl Default for PowerPolicy {
+    fn default() -> Self {
+        Self {
+            lock_on_sleep_hibernate: true,
+            lock_on_session_lock: true,
+            lock_on_low_battery: true,
+            low_battery_threshold_pct: 10,
+            idle_timeout_secs: 300,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServiceStatus {
     pub service_version: String,
@@ -51,6 +80,18 @@ pub struct ServiceStatus {
     pub active_unlocked_sessions: usize,
     pub authorized_exit_armed: bool,
     pub caller_is_elevated: bool,
+    #[serde(default)]
+    pub working_set_kb: u64,
+    #[serde(default)]
+    pub on_battery: Option<bool>,
+    #[serde(default)]
+    pub battery_percent: Option<u8>,
+    #[serde(default)]
+    pub auto_locks_triggered: u64,
+    #[serde(default)]
+    pub last_auto_lock_reason: Option<String>,
+    #[serde(default)]
+    pub power_policy: PowerPolicy,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -60,10 +101,17 @@ pub enum IpcRequest {
     ScanFolder {
         path: String,
     },
+    CancelScan,
+    GetPowerPolicy,
+    SetPowerPolicy {
+        policy: PowerPolicy,
+    },
     InitVault {
         vault_dir: String,
         password: String,
         enable_platform_slot: bool,
+        #[serde(default)]
+        argon2_profile: Argon2Profile,
     },
     LockFolder {
         vault_dir: String,
@@ -85,6 +133,19 @@ pub enum IpcRequest {
         rel_path: String,
         dest_path: String,
         auth: AuthProof,
+    },
+    AddSingleFile {
+        session_token: String,
+        src_path: String,
+        rel_path: String,
+    },
+    RemoveEntry {
+        session_token: String,
+        rel_path: String,
+        auth: AuthProof,
+    },
+    VerifyVaultIntegrity {
+        session_token: String,
     },
     LockSession {
         session_token: String,
@@ -112,6 +173,7 @@ pub enum IpcRequest {
 pub enum IpcResponse {
     Pong,
     Status(ServiceStatus),
+    PowerPolicy(PowerPolicy),
     ScanReport(FolderScanReport),
     VaultInitialized {
         vault_id_hex: String,
@@ -139,6 +201,9 @@ pub enum IpcResponse {
     },
     AuditVerified {
         entry_count: usize,
+    },
+    IntegrityVerified {
+        blobs_verified: usize,
     },
     AuditEntries {
         entries: Vec<AuditEntry>,

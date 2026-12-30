@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Severity {
@@ -34,6 +35,8 @@ pub struct FolderScanReport {
     pub hardlinks_found: usize,
     pub ads_streams_found: usize,
     pub cloud_sync_detected: Option<String>,
+    #[serde(default)]
+    pub cancelled: bool,
     pub risk_score: u8, // 0 (low risk) .. 100 (critical risk)
     pub findings: Vec<SecurityFinding>,
 }
@@ -132,10 +135,16 @@ pub fn detect_cloud_sync(path: &Path) -> Option<String> {
 }
 
 pub fn scan_folder(path: &Path) -> FolderScanReport {
+    let never = AtomicBool::new(false);
+    scan_folder_cancellable(path, &never)
+}
+
+pub fn scan_folder_cancellable(path: &Path, cancel: &AtomicBool) -> FolderScanReport {
     let target_path = path.display().to_string();
     let mut findings = Vec::new();
     let block_reason = check_system_folder_blocklist(path);
     let blocked_system_path = block_reason.is_some();
+    let mut cancelled = false;
 
     if let Some(reason) = &block_reason {
         findings.push(SecurityFinding {
@@ -167,10 +176,18 @@ pub fn scan_folder(path: &Path) -> FolderScanReport {
 
     if path.exists() && path.is_dir() && !blocked_system_path {
         let mut stack: Vec<PathBuf> = vec![path.to_path_buf()];
-        while let Some(dir) = stack.pop() {
+        'outer: while let Some(dir) = stack.pop() {
+            if cancel.load(Ordering::Relaxed) {
+                cancelled = true;
+                break;
+            }
             dirs_scanned += 1;
             if let Ok(entries) = fs::read_dir(&dir) {
                 for entry in entries.flatten() {
+                    if cancel.load(Ordering::Relaxed) {
+                        cancelled = true;
+                        break 'outer;
+                    }
                     let p = entry.path();
                     let Ok(meta) = fs::symlink_metadata(&p) else {
                         continue;
@@ -256,6 +273,16 @@ pub fn scan_folder(path: &Path) -> FolderScanReport {
             Severity::Info => 0,
         });
     }
+    if cancelled {
+        findings.push(SecurityFinding {
+            code: "SCAN_CANCELLED".into(),
+            severity: Severity::Info,
+            title: "Scan stopped early by user".into(),
+            detail: format!("Partial results shown ({files_scanned} file(s) scanned before stop)."),
+            remediation: "Re-run Scan Security to complete the full audit before locking.".into(),
+        });
+    }
+
     let risk_score = score.min(100) as u8;
 
     FolderScanReport {
@@ -269,6 +296,7 @@ pub fn scan_folder(path: &Path) -> FolderScanReport {
         hardlinks_found,
         ads_streams_found,
         cloud_sync_detected,
+        cancelled,
         risk_score,
         findings,
     }
@@ -456,5 +484,13 @@ mod tests {
             Some("Dropbox".to_string())
         );
         assert!(detect_cloud_sync(Path::new("D:\\OfflineVault\\Data")).is_none());
+    }
+
+    #[test]
+    fn cancellable_scan_stops_immediately() {
+        let cancel = AtomicBool::new(true);
+        let report = scan_folder_cancellable(Path::new("."), &cancel);
+        assert!(report.cancelled);
+        assert_eq!(report.files_scanned, 0);
     }
 }

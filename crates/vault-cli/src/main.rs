@@ -8,7 +8,7 @@
 use std::fs::OpenOptions;
 use std::io::{self, BufRead, Write};
 use std::path::Path;
-use vault_ipc::{read_frame, write_frame, AuthProof, IpcRequest, IpcResponse, PIPE_NAME};
+use vault_ipc::{read_frame, write_frame, Argon2Profile, AuthProof, IpcRequest, IpcResponse, PIPE_NAME};
 use vault_scanner::scan_folder;
 use zeroize::Zeroizing;
 
@@ -45,10 +45,17 @@ fn main() {
         "init" => {
             require_admin("init");
             let Some(vault_dir) = args.get(2) else {
-                eprintln!("Usage: vault-cli init <vault_dir> [--enable-platform-slot]");
+                eprintln!("Usage: vault-cli init <vault_dir> [--enable-platform-slot] [--battery-mode | --high-security]");
                 std::process::exit(2);
             };
             let enable_platform_slot = args.iter().any(|a| a == "--enable-platform-slot");
+            let argon2_profile = if args.iter().any(|a| a == "--battery-mode") {
+                Argon2Profile::BatteryLowRam
+            } else if args.iter().any(|a| a == "--high-security") {
+                Argon2Profile::HighSecurity
+            } else {
+                Argon2Profile::Balanced
+            };
             let pw = prompt_masked("New Vault Master Password (min 10 chars): ");
             let pw2 = prompt_masked("Confirm Master Password: ");
             if pw.as_str() != pw2.as_str() {
@@ -59,7 +66,14 @@ fn main() {
                 vault_dir: vault_dir.clone(),
                 password: pw.to_string(),
                 enable_platform_slot,
+                argon2_profile,
             });
+        }
+        "cancel-scan" => {
+            send_and_print(IpcRequest::CancelScan);
+        }
+        "power-policy" => {
+            send_and_print(IpcRequest::GetPowerPolicy);
         }
         "lock" => {
             require_admin("lock");
@@ -144,8 +158,10 @@ fn main() {
                 "VaultGuard CLI (Zero Network Ports, Dual-Authorized)\n\n\
                  Commands:\n\
                  \x20 scan <folder>                                   Run Security Posture Scanner\n\
-                 \x20 status                                          Query Session-0 service status\n\
-                 \x20 init <vault_dir> [--enable-platform-slot]       [Admin+PW] Create Mode B vault\n\
+                 \x20 cancel-scan                                     Stop an active scan/lock job\n\
+                 \x20 power-policy                                    Show hibernate/sleep/lock auto-lock policy\n\
+                 \x20 status                                          Query Session-0 service, RAM & battery status\n\
+                 \x20 init <vault_dir> [--enable-platform-slot] [--battery-mode|--high-security]  [Admin+PW]\n\
                  \x20 lock <vault_dir> <src> [--remove-source] [--apply-ntfs-acl]  [Admin+PW]\n\
                  \x20 unlock <vault_dir>                              [Admin+PW] Unlock vault session\n\
                  \x20 recover <vault_dir>                             [Admin+24-word Key] Recover access\n\

@@ -2,6 +2,7 @@ pub mod dispatcher;
 pub mod win_acl;
 pub mod win_dpapi;
 pub mod win_pipe;
+pub mod win_power;
 pub mod win_scm;
 
 use dispatcher::ServiceState;
@@ -35,7 +36,7 @@ fn main() {
                     eprintln!("[VaultGuardSvc] Install failed: {e}");
                     std::process::exit(1);
                 }
-                println!("Installed hardened service VaultGuardSvc (zero network ports, Session 0).");
+                println!("Installed hardened service VaultGuardSvc (zero network ports, Session 0, sleep/hibernate/lock auto-lock enabled).");
             }
             #[cfg(not(windows))]
             {
@@ -44,11 +45,10 @@ fn main() {
             }
         }
         "--self-test" => {
-            // Safe smoke test for CI runners (no SCM mutation, no host security weakening, zero ports).
             let st = ServiceState::new(false);
             let resp = st.handle_request(vault_ipc::IpcRequest::GetStatus, false, "ci-self-test");
             println!("{}", serde_json::to_string_pretty(&resp).expect("serialize"));
-            // Verify non-admin InitVault is denied (dual authorization guard)
+
             let denied = st.handle_request(
                 vault_ipc::IpcRequest::AuthorizeExit {
                     vault_dir: "D:\\nonexistent".into(),
@@ -66,10 +66,35 @@ fn main() {
                     std::process::exit(1);
                 }
             }
+
+            let cancel = st.handle_request(vault_ipc::IpcRequest::CancelScan, false, "ci-self-test");
+            if matches!(cancel, vault_ipc::IpcResponse::Ok { .. }) {
+                println!("PASS: CancelScan signal handled");
+            } else {
+                eprintln!("FAIL: CancelScan unexpected response: {cancel:?}");
+                std::process::exit(1);
+            }
+
+            let pol_denied = st.handle_request(
+                vault_ipc::IpcRequest::SetPowerPolicy {
+                    policy: vault_ipc::PowerPolicy::default(),
+                },
+                false,
+                "unprivileged-script",
+            );
+            if matches!(pol_denied, vault_ipc::IpcResponse::Error { code, .. } if code == "ADMIN_REQUIRED") {
+                println!("PASS: non-admin SetPowerPolicy blocked (ADMIN_REQUIRED)");
+            } else {
+                eprintln!("FAIL: expected ADMIN_REQUIRED for SetPowerPolicy");
+                std::process::exit(1);
+            }
         }
         "--foreground" => {
-            println!("VaultGuardSvc running in foreground mode (zero network ports, Named Pipe IPC only).");
+            println!("VaultGuardSvc v{} running (zero network ports, Named Pipe IPC, sleep/hibernate/lock auto-lock).", env!("CARGO_PKG_VERSION"));
             let state = ServiceState::new(false);
+            state.spawn_idle_and_battery_reaper();
+            win_power::spawn_power_and_session_watcher(state.clone());
+            win_power::trim_working_set();
             #[cfg(windows)]
             {
                 win_pipe::server::run_pipe_loop(state);

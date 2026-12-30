@@ -77,16 +77,42 @@ jobs:
             Write-Host $statusJson
             if ($LASTEXITCODE -ne 0) { throw "Named Pipe IPC status failed" }
 
+            $policyJson = & "$bin\vault-cli.exe" power-policy
+            Write-Host $policyJson
+            if ($LASTEXITCODE -ne 0) { throw "Named Pipe IPC power-policy failed" }
+
+            & "$bin\vault-cli.exe" cancel-scan
+            if ($LASTEXITCODE -ne 0) { throw "Named Pipe IPC cancel-scan failed" }
+
             & "$bin\vault-cli.exe" panic-lock
             if ($LASTEXITCODE -ne 0) { throw "Named Pipe IPC panic-lock failed" }
           } finally {
             Stop-Process -Id $svc.Id -Force -ErrorAction SilentlyContinue
           }
 
-          Write-Host "5) Generate SHA-256 checksums & stage release bundle..."
+          Write-Host "5) Stage binaries & compile VaultGuard-Setup-0.2.0.exe via Inno Setup..."
           New-Item -ItemType Directory -Force -Path "dist" | Out-Null
           Copy-Item "$bin\vault-service.exe", "$bin\vault-cli.exe", "$bin\vault-gui.exe" -Destination "dist" -Force
           Copy-Item "README.md", "docs\threat_model.md", "docs\vm_test_checklist.md" -Destination "dist" -Force
+          Get-ChildItem "dist\*.exe" | ForEach-Object {
+            $hash = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()
+            "$hash  $($_.Name)"
+          } | Set-Content "dist\SHA256SUMS.txt"
+
+          $iscc = Get-Command ISCC.exe -ErrorAction SilentlyContinue
+          if (-not $iscc) {
+            $isccPath = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+            if (-not (Test-Path $isccPath)) {
+              Write-Host "Installing Inno Setup 6..."
+              winget install --id JRSoftware.InnoSetup --silent --accept-package-agreements --accept-source-agreements
+            }
+          }
+          $isccExe = if ($iscc) { $iscc.Source } elseif (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe") { "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" } else { "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe" }
+          if (-not (Test-Path $isccExe)) { throw "Inno Setup ISCC.exe not found!" }
+          & $isccExe "installer\VaultGuard.iss"
+          if ($LASTEXITCODE -ne 0) { throw "Inno Setup installer build failed!" }
+
+          Write-Host "6) Generate final SHA-256 checksums (including installer EXE)..."
           Get-ChildItem "dist\*.exe" | ForEach-Object {
             $hash = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()
             "$hash  $($_.Name)"

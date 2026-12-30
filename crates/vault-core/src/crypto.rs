@@ -48,6 +48,16 @@ impl Argon2Params {
         }
     }
 
+    /// Low-memory / battery-saving profile (32 MiB, t=3, p=2).
+    /// Still memory-hard Argon2id while cutting peak RAM & laptop CPU wake time in half.
+    pub fn battery_low_ram() -> Self {
+        Self {
+            mem_kib: 32 * 1024,
+            iterations: 3,
+            parallelism: 2,
+        }
+    }
+
     /// High-security profile for dedicated workstations.
     pub fn high_security() -> Self {
         Self {
@@ -306,4 +316,131 @@ pub fn decrypt_chunked(
         )));
     }
     Ok(out)
+}
+
+/// Low-memory streaming AES-256-GCM chunked encryption.
+/// Processes files using only ~2 * `chunk_size` (128 KiB) of RAM regardless of file size,
+/// returning `(total_chunks, plaintext_sha256_hex)`.
+pub fn encrypt_chunked_stream<R: std::io::Read, W: std::io::Write>(
+    file_key: &[u8; KEY_LEN],
+    vault_id: &[u8; 16],
+    file_id: &[u8; 16],
+    nonce_prefix: &[u8; NONCE_PREFIX_LEN],
+    chunk_size: usize,
+    reader: &mut R,
+    writer: &mut W,
+) -> VaultResult<(u32, String)> {
+    let cs = chunk_size.max(1024);
+    let mut buf_curr = Zeroizing::new(vec![0u8; cs]);
+    let mut buf_next = Zeroizing::new(vec![0u8; cs]);
+    let mut hasher = Sha256::new();
+
+    let mut curr_len = read_full_or_eof(reader, &mut buf_curr)?;
+    if curr_len == 0 {
+        let nonce = chunk_nonce(nonce_prefix, 0);
+        let aad = chunk_aad(vault_id, file_id, 0, true);
+        let ct = aead_encrypt(file_key, &nonce, &[], &aad)?;
+        let len_u32 = ct.len() as u32;
+        writer.write_all(&len_u32.to_be_bytes())?;
+        writer.write_all(&ct)?;
+        writer.flush()?;
+        return Ok((1, hex::encode(hasher.finalize())));
+    }
+
+    let mut chunk_idx = 0u32;
+    loop {
+        let next_len = read_full_or_eof(reader, &mut buf_next)?;
+        let is_final = next_len == 0;
+
+        let plain_slice = &buf_curr[..curr_len];
+        hasher.update(plain_slice);
+
+        let nonce = chunk_nonce(nonce_prefix, chunk_idx);
+        let aad = chunk_aad(vault_id, file_id, chunk_idx, is_final);
+        let ct = aead_encrypt(file_key, &nonce, plain_slice, &aad)?;
+        let len_u32 = ct.len() as u32;
+        writer.write_all(&len_u32.to_be_bytes())?;
+        writer.write_all(&ct)?;
+
+        chunk_idx = chunk_idx
+            .checked_add(1)
+            .ok_or_else(|| VaultError::InvalidFormat("File exceeds chunk limit".into()))?;
+
+        if is_final {
+            break;
+        }
+        std::mem::swap(&mut buf_curr, &mut buf_next);
+        curr_len = next_len;
+    }
+
+    writer.flush()?;
+    Ok((chunk_idx, hex::encode(hasher.finalize())))
+}
+
+/// Low-memory streaming AES-256-GCM chunked decryption & SHA-256 verification.
+/// Never buffers the whole file in RAM — ideal for large media/archives and battery efficiency.
+pub fn decrypt_chunked_stream<R: std::io::Read, W: std::io::Write>(
+    file_key: &[u8; KEY_LEN],
+    vault_id: &[u8; 16],
+    file_id: &[u8; 16],
+    nonce_prefix: &[u8; NONCE_PREFIX_LEN],
+    expected_chunks: u32,
+    reader: &mut R,
+    writer: &mut W,
+) -> VaultResult<(u64, String)> {
+    if expected_chunks == 0 {
+        return Err(VaultError::InvalidFormat("Zero expected chunks".into()));
+    }
+    let mut hasher = Sha256::new();
+    let mut chunk_idx = 0u32;
+    let mut total_bytes = 0u64;
+    let mut len_buf = [0u8; 4];
+
+    loop {
+        match reader.read_exact(&mut len_buf) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+            Err(e) => return Err(VaultError::Io(e)),
+        }
+        let len = u32::from_be_bytes(len_buf) as usize;
+        if len < 16 || len > (DEFAULT_CHUNK_SIZE + 1024) * 16 {
+            return Err(VaultError::InvalidFormat("Invalid streamed chunk length".into()));
+        }
+        let mut ct = vec![0u8; len];
+        reader.read_exact(&mut ct)?;
+
+        let is_final = chunk_idx + 1 == expected_chunks;
+        let nonce = chunk_nonce(nonce_prefix, chunk_idx);
+        let aad = chunk_aad(vault_id, file_id, chunk_idx, is_final);
+        let pt = aead_decrypt(file_key, &nonce, &ct, &aad)
+            .map_err(|_| VaultError::InvalidFormat(format!("Chunk {chunk_idx} authentication failed")))?;
+        hasher.update(pt.as_slice());
+        writer.write_all(pt.as_slice())?;
+        total_bytes = total_bytes.saturating_add(pt.len() as u64);
+
+        chunk_idx = chunk_idx
+            .checked_add(1)
+            .ok_or_else(|| VaultError::InvalidFormat("Chunk counter overflow".into()))?;
+    }
+
+    if chunk_idx != expected_chunks {
+        return Err(VaultError::InvalidFormat(format!(
+            "Chunk count mismatch: expected {expected_chunks}, got {chunk_idx}"
+        )));
+    }
+    writer.flush()?;
+    Ok((total_bytes, hex::encode(hasher.finalize())))
+}
+
+fn read_full_or_eof<R: std::io::Read>(reader: &mut R, buf: &mut [u8]) -> std::io::Result<usize> {
+    let mut total = 0usize;
+    while total < buf.len() {
+        match reader.read(&mut buf[total..]) {
+            Ok(0) => break,
+            Ok(n) => total += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(total)
 }

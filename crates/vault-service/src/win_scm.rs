@@ -6,6 +6,7 @@ pub mod scm {
     use crate::dispatcher::ServiceState;
     use crate::win_acl;
     use crate::win_pipe;
+    use crate::win_power;
     use std::sync::OnceLock;
     use windows_sys::Win32::Foundation::{LocalFree, ERROR_ACCESS_DENIED, ERROR_SUCCESS};
     use windows_sys::Win32::Security::DACL_SECURITY_INFORMATION;
@@ -20,6 +21,11 @@ pub mod scm {
         SERVICE_STOPPED, SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS,
     };
     use vault_ipc::{SERVICE_DISPLAY_NAME, SERVICE_NAME};
+
+    const SERVICE_ACCEPT_POWEREVENT: u32 = 0x0000_0040;
+    const SERVICE_ACCEPT_SESSIONCHANGE: u32 = 0x0000_0080;
+    const SERVICE_CONTROL_POWEREVENT: u32 = 0x0000_000D;
+    const SERVICE_CONTROL_SESSIONCHANGE: u32 = 0x0000_000E;
 
     static GLOBAL_STATE: OnceLock<ServiceState> = OnceLock::new();
     static STATUS_HANDLE: OnceLock<usize> = OnceLock::new();
@@ -136,17 +142,22 @@ pub mod scm {
 
         report_status(
             SERVICE_RUNNING,
-            SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN | SERVICE_ACCEPT_PRESHUTDOWN,
+            SERVICE_ACCEPT_STOP
+                | SERVICE_ACCEPT_SHUTDOWN
+                | SERVICE_ACCEPT_PRESHUTDOWN
+                | SERVICE_ACCEPT_POWEREVENT
+                | SERVICE_ACCEPT_SESSIONCHANGE,
             2,
         );
 
+        state.spawn_idle_and_battery_reaper();
         win_pipe::server::run_pipe_loop(state);
         report_status(SERVICE_STOPPED, 0, 3);
     }
 
     unsafe extern "system" fn ctrl_handler(
         dw_control: u32,
-        _dw_event_type: u32,
+        dw_event_type: u32,
         _lp_event_data: *mut core::ffi::c_void,
         _lp_context: *mut core::ffi::c_void,
     ) -> u32 {
@@ -155,6 +166,23 @@ pub mod scm {
         };
         match dw_control {
             SERVICE_CONTROL_INTERROGATE => ERROR_SUCCESS,
+            SERVICE_CONTROL_POWEREVENT => {
+                if dw_event_type as usize == win_power::PBT_APMSUSPEND {
+                    state.handle_power_suspend();
+                }
+                ERROR_SUCCESS
+            }
+            SERVICE_CONTROL_SESSIONCHANGE => {
+                let evt = dw_event_type as usize;
+                if evt == win_power::WTS_SESSION_LOCK
+                    || evt == win_power::WTS_SESSION_LOGOFF
+                    || evt == win_power::WTS_CONSOLE_DISCONNECT
+                    || evt == win_power::WTS_REMOTE_DISCONNECT
+                {
+                    state.handle_session_lock();
+                }
+                ERROR_SUCCESS
+            }
             SERVICE_CONTROL_STOP => {
                 // Reject `sc stop` / Task Manager Stop unless password-authorized exit is armed!
                 if state.is_exit_authorized() {
