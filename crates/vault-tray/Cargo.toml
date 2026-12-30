@@ -1,0 +1,11 @@
+[package]
+name = "vault-tray"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+vault-ipc = { path = "../vault-ipc" }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true

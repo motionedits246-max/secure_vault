@@ -441,7 +441,7 @@ impl VaultGuardApp {
                         s.auto_locks_triggered
                     )
                 } else {
-                    "v0.3.0 • Idle (0% CPU) • Click Refresh to link local Named Pipe".into()
+                    "v0.4.0 • Headless tray active • Click Refresh to link Named Pipe".into()
                 };
                 ui.label(RichText::new(sub).size(12.0).color(Palette::TEXT_SECONDARY));
             });
@@ -1280,13 +1280,35 @@ impl VaultGuardApp {
     }
 }
 
+fn ensure_background_tray_running() {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                let tray = dir.join("vault-tray.exe");
+                if tray.exists() {
+                    let _ = std::process::Command::new(tray)
+                        .creation_flags(CREATE_NO_WINDOW)
+                        .spawn();
+                }
+            }
+        }
+    }
+}
+
 fn main() -> eframe::Result<()> {
+    // Ensure headless tray + auto-start + background protection service are alive.
+    // Closing this GUI window frees 100% of GPU/OpenGL RAM while VaultGuard stays running in the tray.
+    ensure_background_tray_running();
+
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1020.0, 740.0])
             .with_min_inner_size([840.0, 600.0])
             .with_icon(theme::build_app_icon())
-            .with_title("VaultGuard v0.3.0"),
+            .with_title("VaultGuard v0.4.0"),
         ..Default::default()
     };
     eframe::run_native(

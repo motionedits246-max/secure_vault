@@ -1,12 +1,14 @@
-; VaultGuard v0.3.0 Windows x64 Installer (Inno Setup)
+; VaultGuard v0.4.0 Windows x64 Installer (Inno Setup)
+; - Automatically registers vault-tray.exe for Windows startup (HKCU\...\Run)
+; - Always runs headlessly in the system tray even when the GUI window is closed
 ; - Zero open network ports
 ; - Zero changes to Windows Defender, Secure Boot, UAC, or Test Signing
-; - Optional Session-0 service registration (unchecked by default for safe first testing)
 
 #define MyAppName "VaultGuard"
-#define MyAppVersion "0.3.0"
+#define MyAppVersion "0.4.0"
 #define MyAppPublisher "VaultGuard"
 #define MyAppExeName "vault-gui.exe"
+#define MyTrayExeName "vault-tray.exe"
 
 [Setup]
 AppId={{8F9C3F17-4A92-4E81-A82C-7A6B5C4D2E10}
@@ -30,10 +32,15 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
 Name: "desktopicon"; Description: "Create a &Desktop shortcut"; GroupDescription: "Shortcuts:"
+Name: "autostart"; Description: "Start {#MyAppName} headless tray automatically with Windows"; GroupDescription: "Background Protection:"
 Name: "installservice"; Description: "Register hardened Session-0 Service (VaultGuardSvc) — optional, for always-on protection"; GroupDescription: "Advanced Security:"; Flags: unchecked
+
+[Registry]
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "VaultGuard"; ValueData: """{app}\{#MyTrayExeName}"""; Flags: uninsdeletevalue; Tasks: autostart
 
 [Files]
 Source: "..\dist\vault-gui.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\dist\vault-tray.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\dist\vault-service.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\dist\vault-cli.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\dist\SHA256SUMS.txt"; DestDir: "{app}"; Flags: ignoreversion
@@ -43,13 +50,14 @@ Source: "..\dist\vm_test_checklist.md"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
-Name: "{group}\{#MyAppName} (Start Foreground Service)"; Filename: "{app}\vault-service.exe"; Parameters: "--foreground"
+Name: "{group}\{#MyAppName} (Background Tray)"; Filename: "{app}\{#MyTrayExeName}"
 Name: "{group}\Uninstall {#MyAppName}"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
 
 [Run]
 Filename: "{app}\vault-service.exe"; Parameters: "--install"; Flags: runhidden waituntilterminated; Tasks: installservice; StatusMsg: "Registering hardened VaultGuardSvc (zero network ports)..."
-Filename: "{app}\{#MyAppExeName}"; Description: "Launch {#MyAppName}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\{#MyTrayExeName}"; Flags: nowait; StatusMsg: "Starting VaultGuard background tray icon..."
+Filename: "{app}\{#MyAppExeName}"; Description: "Open {#MyAppName} window"; Flags: nowait postinstall skipifsilent
 
 [Code]
 function InitializeUninstall(): Boolean;
