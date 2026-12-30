@@ -1,11 +1,11 @@
-; VaultGuard v0.4.0 Windows x64 Installer (Inno Setup)
+; VaultGuard v0.4.1 Windows x64 Installer (Inno Setup)
 ; - Automatically registers vault-tray.exe for Windows startup (HKCU\...\Run)
 ; - Always runs headlessly in the system tray even when the GUI window is closed
 ; - Zero open network ports
 ; - Zero changes to Windows Defender, Secure Boot, UAC, or Test Signing
 
 #define MyAppName "VaultGuard"
-#define MyAppVersion "0.4.0"
+#define MyAppVersion "0.4.1"
 #define MyAppPublisher "VaultGuard"
 #define MyAppExeName "vault-gui.exe"
 #define MyTrayExeName "vault-tray.exe"

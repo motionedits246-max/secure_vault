@@ -378,15 +378,18 @@ impl eframe::App for VaultGuardApp {
                 );
             });
 
-        // Main content area with generous obsidian spacing
+        // Main content area with generous obsidian spacing (+ bottom toast clearance)
         egui::CentralPanel::default()
             .frame(Frame::none().fill(Color32::TRANSPARENT).inner_margin(Margin::symmetric(24.0, 18.0)))
             .show(ctx, |ui| {
-                ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| match self.tab {
-                    Tab::Dashboard => self.render_dashboard(ui, ctx),
-                    Tab::Setup => self.render_setup(ui, ctx),
-                    Tab::Browser => self.render_browser(ui, ctx),
-                    Tab::PowerAuditExit => self.render_power_audit_exit(ui, ctx),
+                ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {
+                    match self.tab {
+                        Tab::Dashboard => self.render_dashboard(ui, ctx),
+                        Tab::Setup => self.render_setup(ui, ctx),
+                        Tab::Browser => self.render_browser(ui, ctx),
+                        Tab::PowerAuditExit => self.render_power_audit_exit(ui, ctx),
+                    }
+                    ui.add_space(76.0);
                 });
             });
 
@@ -441,7 +444,7 @@ impl VaultGuardApp {
                         s.auto_locks_triggered
                     )
                 } else {
-                    "v0.4.0 • Headless tray active • Click Refresh to link Named Pipe".into()
+                    "v0.4.1 • Headless tray active • Click Refresh to link Named Pipe".into()
                 };
                 ui.label(RichText::new(sub).size(12.0).color(Palette::TEXT_SECONDARY));
             });
@@ -629,6 +632,32 @@ impl VaultGuardApp {
                 });
             });
             ui.add_space(8.0);
+            if !self.vault_dir.trim().is_empty()
+                && !std::path::Path::new(&self.vault_dir)
+                    .join(vault_core::HEADER_FILE)
+                    .exists()
+            {
+                Frame::none()
+                    .fill(Palette::AMBER_BG)
+                    .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(251, 191, 36, 75)))
+                    .rounding(Rounding::same(14.0))
+                    .inner_margin(Margin::symmetric(14.0, 10.0))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let (ir, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+                            icons::draw(ui.painter(), ir.center(), 15.0, LucideIcon::AlertTriangle, Palette::AMBER_FG);
+                            ui.label(
+                                RichText::new("No vault exists at this folder yet — create it first to set your password & Recovery Key.")
+                                    .size(12.5)
+                                    .color(Palette::AMBER_FG),
+                            );
+                            if pill_button(ui, Some(LucideIcon::KeyRound), "Go to Vault Setup", PillStyle::Glass, true).clicked() {
+                                self.tab = Tab::Setup;
+                            }
+                        });
+                    });
+                ui.add_space(6.0);
+            }
             glass_toggle(ui, &mut self.remove_source, "Best-effort wipe & remove original plaintext after SHA-256 verification");
             glass_toggle(ui, &mut self.apply_ntfs_acl, "Apply hardened NTFS Deny DACL on vault container (SYSTEM only)");
             ui.add_space(6.0);
@@ -1236,6 +1265,7 @@ impl VaultGuardApp {
             self.toast = None;
             return;
         }
+        let mut dismiss = false;
         if let Some(toast) = &self.toast {
             let remaining = (toast.expires_at - now) as f32;
             let alpha = (remaining / 0.45).clamp(0.0, 1.0);
@@ -1251,7 +1281,7 @@ impl VaultGuardApp {
                 .order(Order::Foreground)
                 .anchor(Align2::RIGHT_BOTTOM, Vec2::new(-22.0, -22.0))
                 .show(ctx, |ui| {
-                    Frame::none()
+                    let resp = Frame::none()
                         .fill(bg)
                         .stroke(Stroke::new(1.0, border))
                         .rounding(Rounding::same(Palette::PILL_ROUNDING))
@@ -1272,10 +1302,19 @@ impl VaultGuardApp {
                                         .color(Color32::from_rgba_unmultiplied(244, 245, 247, (255.0 * alpha) as u8)),
                                 );
                             });
-                        });
+                        })
+                        .response
+                        .interact(Sense::click())
+                        .on_hover_text("Click to dismiss");
+                    if resp.clicked() {
+                        dismiss = true;
+                    }
                 });
             // Only repaint while fading out / waiting to dismiss, then stop (0% idle CPU)
             ctx.request_repaint_after(std::time::Duration::from_millis(if remaining < 0.5 { 33 } else { 250 }));
+        }
+        if dismiss {
+            self.toast = None;
         }
     }
 }
@@ -1308,7 +1347,7 @@ fn main() -> eframe::Result<()> {
             .with_inner_size([1020.0, 740.0])
             .with_min_inner_size([840.0, 600.0])
             .with_icon(theme::build_app_icon())
-            .with_title("VaultGuard v0.4.0"),
+            .with_title("VaultGuard v0.4.1"),
         ..Default::default()
     };
     eframe::run_native(

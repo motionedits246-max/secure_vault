@@ -104,7 +104,7 @@ jobs:
             Get-Process -Name "vault-service" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
           }
 
-          Write-Host "5) Stage binaries & compile VaultGuard-Setup-0.4.0.exe via Inno Setup..."
+          Write-Host "5) Stage binaries & compile VaultGuard-Setup-0.4.1.exe via Inno Setup..."
           New-Item -ItemType Directory -Force -Path "dist" | Out-Null
           Copy-Item "$bin\vault-service.exe", "$bin\vault-cli.exe", "$bin\vault-gui.exe", "$bin\vault-tray.exe" -Destination "dist" -Force
           Copy-Item "README.md", "docs\threat_model.md", "docs\vm_test_checklist.md" -Destination "dist" -Force

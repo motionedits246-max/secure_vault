@@ -34,12 +34,18 @@ mod imp {
     ///   Strips SERVICE_STOP, SERVICE_PAUSE_CONTINUE, SERVICE_CHANGE_CONFIG, DELETE, WRITE_DAC, WRITE_OWNER.
     pub const SERVICE_HARDEN_SDDL: &str = "D:P(A;;GA;;;SY)(A;;CCLCSWRPLORC;;;BA)(A;;CCLCSWRPLORC;;;IU)";
 
-    /// SDDL for a locked vault directory (Mode B):
+    /// SDDL for a locked vault directory when running as Session-0 LocalSystem service:
     /// - SYSTEM (`SY`): full control (inherited to children) so VaultGuardSvc operates cleanly.
     /// - Explicit Deny on Interactive Users (`IU`), Built-in Users (`BU`), Administrators (`BA`), Anonymous (`AN`).
     ///   NOTE: NEVER deny `WD` (Everyone), because `WD` includes `SYSTEM`!
     pub const VAULT_LOCK_NTFS_SDDL: &str =
         "D:P(D;OICI;FA;;;IU)(D;OICI;FA;;;BU)(D;OICI;FA;;;BA)(D;OICI;FA;;;AN)(A;OICI;FA;;;SY)";
+
+    /// Safe SDDL when running in foreground/tray mode under an elevated Admin token:
+    /// - Protected DACL (`D:P`) strips inheritance and grants ONLY `SYSTEM` (`SY`) and `Administrators` (`BA`).
+    /// - Standard non-admin users have zero Allow ACEs -> Access Denied, WITHOUT locking out
+    ///   the foreground Admin service itself (whose token also contains `BU`).
+    pub const VAULT_LOCK_FOREGROUND_SDDL: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
 
     /// SDDL used when restoring a folder after authorized unlock/uninstall.
     pub const VAULT_UNLOCK_NTFS_SDDL: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
@@ -187,8 +193,13 @@ mod imp {
         }
     }
 
-    pub fn lock_folder_ntfs(path: &Path) -> Result<(), String> {
-        apply_folder_sddl(path, VAULT_LOCK_NTFS_SDDL)
+    pub fn lock_folder_ntfs(path: &Path, running_as_system_service: bool) -> Result<(), String> {
+        let sddl = if running_as_system_service {
+            VAULT_LOCK_NTFS_SDDL
+        } else {
+            VAULT_LOCK_FOREGROUND_SDDL
+        };
+        apply_folder_sddl(path, sddl)
     }
 
     pub fn unlock_folder_ntfs(path: &Path) -> Result<(), String> {
@@ -212,7 +223,7 @@ pub fn harden_current_process_dacl() -> Result<(), String> {
     Ok(())
 }
 #[cfg(not(windows))]
-pub fn lock_folder_ntfs(_path: &std::path::Path) -> Result<(), String> {
+pub fn lock_folder_ntfs(_path: &std::path::Path, _running_as_system_service: bool) -> Result<(), String> {
     Ok(())
 }
 #[cfg(not(windows))]

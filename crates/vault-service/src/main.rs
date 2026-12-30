@@ -88,6 +88,24 @@ fn main() {
                 eprintln!("FAIL: expected ADMIN_REQUIRED for SetPowerPolicy");
                 std::process::exit(1);
             }
+
+            let missing_vault = st.handle_request(
+                vault_ipc::IpcRequest::LockFolder {
+                    vault_dir: "D:\\__nonexistent_vault_ci__".into(),
+                    source_dir: "D:\\__nonexistent_src_ci__".into(),
+                    remove_source: false,
+                    apply_ntfs_acl: false,
+                    auth: vault_ipc::AuthProof::Password("anything1234".into()),
+                },
+                true,
+                "ci-self-test",
+            );
+            if matches!(missing_vault, vault_ipc::IpcResponse::Error { code, .. } if code == "VAULT_NOT_FOUND") {
+                println!("PASS: missing vault returns VAULT_NOT_FOUND (not misleading AUTH_FAILED)");
+            } else {
+                eprintln!("FAIL: expected VAULT_NOT_FOUND, got {missing_vault:?}");
+                std::process::exit(1);
+            }
         }
         "--foreground" => {
             println!("VaultGuardSvc v{} running (zero network ports, Named Pipe IPC, sleep/hibernate/lock auto-lock).", env!("CARGO_PKG_VERSION"));

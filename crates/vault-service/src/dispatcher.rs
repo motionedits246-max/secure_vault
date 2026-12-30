@@ -13,7 +13,8 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use vault_core::{
     init_vault, unlock_with_password, unlock_with_recovery_phrase, unlock_with_shamir_shares,
-    unlock_with_unsealed_platform_kek, Argon2Params, AuditLog, UnlockedVault, AUDIT_FILE,
+    unlock_with_unsealed_platform_kek, Argon2Params, AuditLog, UnlockedVault, VaultError,
+    AUDIT_FILE, HEADER_FILE,
 };
 use vault_ipc::{
     Argon2Profile, AuthProof, IpcRequest, IpcResponse, PowerPolicy, ServiceStatus,
@@ -316,6 +317,20 @@ impl ServiceState {
                 if let Some(reason) = check_system_folder_blocklist(Path::new(&vault_dir)) {
                     return err("SYS_PATH_BLOCKED", &reason);
                 }
+                if !Path::new(&vault_dir).join(HEADER_FILE).exists() {
+                    return err(
+                        "VAULT_NOT_FOUND",
+                        &format!(
+                            "No vault found at '{vault_dir}'. Open 'Vault Setup' first to create a vault and save your Recovery Key."
+                        ),
+                    );
+                }
+                if !Path::new(&source_dir).is_dir() {
+                    return err(
+                        "SOURCE_NOT_FOUND",
+                        &format!("Target folder '{source_dir}' does not exist."),
+                    );
+                }
                 let mut vault = match authenticate_vault(Path::new(&vault_dir), &auth, actor) {
                     Ok(v) => v,
                     Err(resp) => return resp,
@@ -334,7 +349,7 @@ impl ServiceState {
 
                 let mut ntfs_ok = false;
                 if apply_ntfs_acl {
-                    ntfs_ok = win_acl::lock_folder_ntfs(Path::new(&vault_dir)).is_ok();
+                    ntfs_ok = win_acl::lock_folder_ntfs(Path::new(&vault_dir), self.running_as_service).is_ok();
                 }
                 win_power::trim_working_set();
 
@@ -565,30 +580,59 @@ impl ServiceState {
 }
 
 #[allow(clippy::result_large_err)]
+fn map_vault_err(e: VaultError) -> IpcResponse {
+    match e {
+        VaultError::InvalidCredential => err("AUTH_FAILED", "Invalid password or recovery key."),
+        VaultError::Throttled(secs) => err("THROTTLED", &format!("Too many failed attempts; retry in {secs}s.")),
+        VaultError::Io(io_err) if io_err.kind() == std::io::ErrorKind::NotFound => err(
+            "VAULT_NOT_FOUND",
+            "Vault files not found at that folder. Open 'Vault Setup' first to create a vault.",
+        ),
+        VaultError::Io(io_err) if io_err.kind() == std::io::ErrorKind::PermissionDenied => err(
+            "ACCESS_DENIED",
+            "Access denied reading vault files. If locked by Session-0 service, use the service mode.",
+        ),
+        VaultError::Io(io_err) => err("IO_ERROR", &format!("I/O error: {io_err}")),
+        VaultError::InvalidFormat(msg) => err("INVALID_VAULT", &msg),
+        VaultError::Denied(msg) => err("DENIED", &msg),
+        other => err("AUTH_FAILED", &other.to_string()),
+    }
+}
+
+#[allow(clippy::result_large_err)]
 fn authenticate_vault(
     vault_dir: &Path,
     auth: &AuthProof,
     actor: &str,
 ) -> Result<UnlockedVault, IpcResponse> {
+    if !vault_dir.join(HEADER_FILE).exists() {
+        return Err(err(
+            "VAULT_NOT_FOUND",
+            &format!(
+                "No vault found at '{}'. Open 'Vault Setup' first to create a vault and save your Recovery Key.",
+                vault_dir.display()
+            ),
+        ));
+    }
     match auth {
         AuthProof::Password(pw) => unlock_with_password(vault_dir, pw.as_bytes(), actor)
-            .map_err(|e| err("AUTH_FAILED", &e.to_string())),
+            .map_err(map_vault_err),
         AuthProof::RecoveryPhrase24Words(phrase) => {
             unlock_with_recovery_phrase(vault_dir, phrase, actor)
-                .map_err(|e| err("AUTH_FAILED", &e.to_string()))
+                .map_err(map_vault_err)
         }
         AuthProof::ShamirShares(shares) => unlock_with_shamir_shares(vault_dir, shares, actor)
-            .map_err(|e| err("AUTH_FAILED", &e.to_string())),
+            .map_err(map_vault_err),
         AuthProof::PlatformSealedSlot => {
             let header = vault_core::load_header(vault_dir)
-                .map_err(|e| err("INVALID_VAULT", &e.to_string()))?;
+                .map_err(map_vault_err)?;
             let slot = header.platform_slot.as_ref().ok_or_else(|| {
                 err("SLOT_MISSING", "Windows DPAPI/TPM convenience slot is not enabled for this vault.")
             })?;
             let raw_kek = win_dpapi::unseal_platform_kek(&slot.sealed_kek_b64)
                 .map_err(|e| err("PLATFORM_UNSEAL_FAILED", &e))?;
             unlock_with_unsealed_platform_kek(vault_dir, &raw_kek, actor)
-                .map_err(|e| err("AUTH_FAILED", &e.to_string()))
+                .map_err(map_vault_err)
         }
     }
 }
