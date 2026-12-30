@@ -1,0 +1,13 @@
+[package]
+name = "vault-ipc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+vault-core = { path = "../vault-core" }
+vault-scanner = { path = "../vault-scanner" }
+zeroize.workspace = true

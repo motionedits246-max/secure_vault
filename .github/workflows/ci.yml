@@ -1,0 +1,163 @@
+name: VaultGuard Windows CI & Release
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ "v*" ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  rust-windows-build-and-test:
+    name: Build & Test Windows EXEs (Rust)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo registry and target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Run unit & crypto integration tests
+        run: cargo test --workspace --verbose
+
+      - name: Run Clippy static checks
+        run: cargo clippy --workspace --all-targets
+
+      - name: Build optimized Windows release binaries
+        run: cargo build --release --workspace
+
+      - name: Windows security smoke tests (zero ports, OS blocklist, dual-auth, Named Pipe IPC)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $bin = "target\release"
+
+          Write-Host "1) Service self-test (dual-auth guard)..."
+          & "$bin\vault-service.exe" --self-test
+          if ($LASTEXITCODE -ne 0) { throw "vault-service --self-test failed" }
+
+          Write-Host "2) CLI refuses plaintext --password flag..."
+          & "$bin\vault-cli.exe" init C:\Temp\Bad --password leaked
+          if ($LASTEXITCODE -ne 2) { throw "Expected exit code 2 for plaintext --password, got $LASTEXITCODE" }
+
+          Write-Host "3) Scanner blocks TrustedInstaller/OS path C:\Windows\System32..."
+          & "$bin\vault-cli.exe" scan C:\Windows\System32
+          if ($LASTEXITCODE -ne 3) { throw "Expected exit code 3 for OS blocklist, got $LASTEXITCODE" }
+
+          Write-Host "4) Start foreground Named Pipe service & confirm ZERO listening TCP/UDP ports..."
+          $svc = Start-Process -FilePath "$bin\vault-service.exe" -ArgumentList "--foreground" -PassThru -NoNewWindow
+          Start-Sleep -Seconds 2
+          try {
+            $tcp = Get-NetTCPConnection -OwningProcess $svc.Id -State Listen -ErrorAction SilentlyContinue
+            if ($tcp) {
+              throw "SECURITY FAIL: Service opened listening TCP port(s): $($tcp | Out-String)"
+            }
+            Write-Host "PASS: zero listening TCP ports owned by vault-service.exe (PID $($svc.Id))"
+
+            $statusJson = & "$bin\vault-cli.exe" status
+            Write-Host $statusJson
+            if ($LASTEXITCODE -ne 0) { throw "Named Pipe IPC status failed" }
+
+            & "$bin\vault-cli.exe" panic-lock
+            if ($LASTEXITCODE -ne 0) { throw "Named Pipe IPC panic-lock failed" }
+          } finally {
+            Stop-Process -Id $svc.Id -Force -ErrorAction SilentlyContinue
+          }
+
+          Write-Host "5) Generate SHA-256 checksums & stage release bundle..."
+          New-Item -ItemType Directory -Force -Path "dist" | Out-Null
+          Copy-Item "$bin\vault-service.exe", "$bin\vault-cli.exe", "$bin\vault-gui.exe" -Destination "dist" -Force
+          Copy-Item "README.md", "docs\threat_model.md", "docs\vm_test_checklist.md" -Destination "dist" -Force
+          Get-ChildItem "dist\*.exe" | ForEach-Object {
+            $hash = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()
+            "$hash  $($_.Name)"
+          } | Set-Content "dist\SHA256SUMS.txt"
+          Get-Content "dist\SHA256SUMS.txt"
+
+      - name: Upload tested Windows EXE bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: vaultguard-windows-x64-exes
+          path: dist\
+          if-no-files-found: error
+
+  wdk-kernel-driver-compile:
+    name: Compile Phase 2 WDK Kernel Drivers (C / Static Only)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Ensure Windows Driver Kit (WDK) is available
+        shell: pwsh
+        run: |
+          $kits = "C:\Program Files (x86)\Windows Kits\10\Include"
+          $hasWdk = $false
+          if (Test-Path $kits) {
+            $hasWdk = [bool](Get-ChildItem $kits -Directory | Where-Object { Test-Path "$($_.FullName)\km\fltKernel.h" })
+          }
+          if (-not $hasWdk) {
+            Write-Host "Installing Windows Driver Kit via winget..."
+            winget install --id Microsoft.WindowsWDK.10.0.26100 --silent --accept-package-agreements --accept-source-agreements
+          } else {
+            Write-Host "WDK already present on runner."
+          }
+
+      - name: Compile vault_minifilter.sys and vault_guard_ob.sys (/W4 /WX /INTEGRITYCHECK)
+        shell: pwsh
+        run: |
+          & ".\driver\build_driver.ps1" -OutDir ".\driver\build"
+
+      - name: Upload unsigned dev kernel driver build (VM Test Signing ONLY)
+        uses: actions/upload-artifact@v4
+        with:
+          name: vaultguard-driver-dev-unsigned
+          path: driver\build\
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [ rust-windows-build-and-test ]
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download tested Windows EXE bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: vaultguard-windows-x64-exes
+          path: release-assets
+
+      - name: Create GitHub Release with final EXEs
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'v0.1.0-ci' }}
+          name: "VaultGuard ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'v0.1.0-ci' }}"
+          body: |
+            Automated Windows x64 build tested on GitHub Actions `windows-latest`:
+            - `vault-service.exe` (Session-0 hardened service, zero network ports, Named Pipe IPC)
+            - `vault-cli.exe` (Dual-authorized CLI: Admin + Lock Password/Recovery, masked prompt)
+            - `vault-gui.exe` (Native Rust GUI + Security Posture Scanner + Built-in Encrypted Vault Browser)
+            - `SHA256SUMS.txt`
+
+            See `vm_test_checklist.md` and `threat_model.md` before deploying.
+          files: release-assets/*

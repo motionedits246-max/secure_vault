@@ -1,0 +1,16 @@
+[package]
+name = "vault-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+vault-core = { path = "../vault-core" }
+vault-ipc = { path = "../vault-ipc" }
+vault-scanner = { path = "../vault-scanner" }
+zeroize.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
