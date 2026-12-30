@@ -410,7 +410,8 @@ impl VaultGuardApp {
             }
         }
 
-        if let Some(words) = &self.created_recovery_words {
+        let mut clear_recovery = false;
+        if let Some(mut words) = self.created_recovery_words.clone() {
             ui.add_space(10.0);
             ui.group(|ui| {
                 ui.label(
@@ -422,7 +423,7 @@ impl VaultGuardApp {
                     ui.label(format!("Recovery Key Fingerprint: {fp}"));
                 }
                 ui.label(RichText::new("24-Word Offline Recovery Key:").strong());
-                ui.code(words);
+                ui.code(&words);
                 ui.add_space(6.0);
                 ui.label(RichText::new("Shamir 2-of-3 Split Shares (any 2 unlock the vault):").strong());
                 for (i, s) in self.created_shamir_shares.iter().enumerate() {
@@ -434,15 +435,19 @@ impl VaultGuardApp {
                     .add_enabled(self.recovery_saved_ack, egui::Button::new("Clear Recovery Key From Screen"))
                     .clicked()
                 {
-                    if let Some(mut w) = self.created_recovery_words.take() {
-                        w.zeroize();
-                    }
-                    for s in &mut self.created_shamir_shares {
-                        s.zeroize();
-                    }
-                    self.created_shamir_shares.clear();
+                    clear_recovery = true;
                 }
             });
+            words.zeroize();
+        }
+        if clear_recovery {
+            if let Some(mut w) = self.created_recovery_words.take() {
+                w.zeroize();
+            }
+            for s in &mut self.created_shamir_shares {
+                s.zeroize();
+            }
+            self.created_shamir_shares.clear();
         }
     }
 
