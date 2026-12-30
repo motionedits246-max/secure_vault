@@ -100,7 +100,7 @@ fn main() {
                 true,
                 "ci-self-test",
             );
-            if matches!(missing_vault, vault_ipc::IpcResponse::Error { code, .. } if code == "VAULT_NOT_FOUND") {
+            if matches!(&missing_vault, vault_ipc::IpcResponse::Error { code, .. } if code == "VAULT_NOT_FOUND") {
                 println!("PASS: missing vault returns VAULT_NOT_FOUND (not misleading AUTH_FAILED)");
             } else {
                 eprintln!("FAIL: expected VAULT_NOT_FOUND, got {missing_vault:?}");
